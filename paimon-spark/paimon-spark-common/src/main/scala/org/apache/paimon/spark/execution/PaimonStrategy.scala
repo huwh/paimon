@@ -24,7 +24,7 @@ import org.apache.paimon.globalindex.{GlobalIndexResult, IndexedSplit, ScoredGlo
 import org.apache.paimon.partition.PartitionPredicate
 import org.apache.paimon.partition.PartitionPredicate.splitPartitionPredicatesAndDataPredicates
 import org.apache.paimon.predicate.{Predicate, PredicateBuilder}
-import org.apache.paimon.spark.{PaimonBaseScan, PaimonRecordReaderIterator, PaimonScan, PostponeMergeInputScan, PostponeMergeOnRead, SparkCatalog, SparkGenericCatalog, SparkTable, SparkUtils}
+import org.apache.paimon.spark.{PaimonBaseScan, PaimonRecordReaderIterator, PaimonScan, PostponeMergeInputScan, PostponeMergeOnRead, SparkCatalog, SparkConnectorOptions, SparkGenericCatalog, SparkTable, SparkUtils}
 import org.apache.paimon.spark.catalog.{SparkBaseCatalog, SupportView}
 import org.apache.paimon.spark.catalyst.analysis.ResolvedPaimonView
 import org.apache.paimon.spark.catalyst.optimizer.PushDownMapSelectedKeys
@@ -34,8 +34,9 @@ import org.apache.paimon.spark.data.SparkInternalRow
 import org.apache.paimon.spark.format.PaimonFormatTable
 import org.apache.paimon.spark.read.VectorSearchResultUtils
 import org.apache.paimon.spark.schema.PaimonMetadataColumn
-import org.apache.paimon.table.{InnerTable, SpecialFields, Table}
-import org.apache.paimon.table.source.{BatchVectorSearchBuilder, DataSplit, InnerTableScan, PrimaryKeyScoredResult, PrimaryKeySearchPosition, PrimaryKeyVectorResult, ReadBuilder, VectorScan}
+import org.apache.paimon.spark.util.OptionUtils
+import org.apache.paimon.table.{FileStoreTable, InnerTable, SpecialFields, Table}
+import org.apache.paimon.table.source.{BatchVectorSearchBuilder, CentroidVectorSearchPlan, DataSplit, InnerTableScan, PrimaryKeyScoredResult, PrimaryKeySearchPosition, PrimaryKeyVectorResult, ReadBuilder, VectorScan}
 import org.apache.paimon.types.RowType
 import org.apache.paimon.utils.RoaringNavigableMap64
 
@@ -56,6 +57,7 @@ import org.apache.spark.sql.execution.datasources.v2.{DataSourceV2Implicits, Dat
 import org.apache.spark.sql.execution.exchange.ShuffleExchangeLike
 import org.apache.spark.sql.execution.joins.{BroadcastHashJoinExec, BroadcastNestedLoopJoinExec}
 import org.apache.spark.sql.execution.shim.{PaimonCreateTableAsSelectStrategy, PaimonReplaceTableAsSelectStrategy, PaimonReplaceTableStrategy}
+import org.apache.spark.sql.internal.SQLConf
 import org.apache.spark.sql.paimon.shims.SparkShimLoader
 import org.apache.spark.sql.types.ArrayType
 
@@ -129,8 +131,26 @@ case class PaimonStrategy(spark: SparkSession)
       val input = buildInternalRow(args)
       PaimonCallExec(c.output, procedure, input) :: Nil
 
-    case lvs: LateralVectorSearch =>
-      LateralVectorSearchExec(
+    case PhysicalOperation(projects, filters, lvs: LateralVectorSearch) =>
+      val centroidShuffleEnabled = OptionUtils
+        .getOptionString(SparkConnectorOptions.VECTOR_SEARCH_LATERAL_JOIN_CENTROID_SHUFFLE_ENABLED)
+        .toBoolean
+      val outerOutput = if (centroidShuffleEnabled) {
+        require(
+          lvs.searchFilters.isEmpty,
+          "Centroid shuffle does not support searched-table filters.")
+        require(
+          VectorSearchResultUtils.isVectorSearchMetaOnly(lvs.vectorSearchOutput.map(_.name)),
+          "Centroid shuffle only supports searched-table row ID and score projections."
+        )
+        // The query vector still binds against the full child output.
+        val required =
+          AttributeSet.fromAttributeSets((projects ++ filters ++ lvs.projectList).map(_.references))
+        lvs.left.output.filter(required.contains)
+      } else {
+        lvs.left.output
+      }
+      val search = LateralVectorSearchExec(
         lvs.innerTable,
         lvs.columnName,
         lvs.queryVectorExpr,
@@ -140,8 +160,12 @@ case class PaimonStrategy(spark: SparkSession)
         lvs.projectList,
         lvs.projectOutput,
         lvs.searchFilters,
-        planLater(lvs.left)
-      ) :: Nil
+        planLater(lvs.left),
+        outerOutput,
+        centroidShuffleEnabled
+      )
+      val filtered = filters.reduceLeftOption(And).map(FilterExec(_, search)).getOrElse(search)
+      (if (projects == filtered.output) filtered else ProjectExec(projects, filtered)) :: Nil
 
     case t @ ShowTagsCommand(PaimonCatalogAndIdentifier(catalog, ident)) =>
       ShowTagsExec(catalog, ident, t.output) :: Nil
@@ -365,13 +389,15 @@ case class LateralVectorSearchExec(
     projectList: Seq[Expression],
     projectOutput: Seq[Attribute],
     searchFilters: Seq[Expression],
-    child: SparkPlan)
+    child: SparkPlan,
+    outerOutput: Seq[Attribute],
+    centroidShuffleEnabled: Boolean)
   extends SparkPlan
   with PredicateHelper {
 
   override def children: Seq[SparkPlan] = Seq(child)
 
-  override def output: Seq[Attribute] = child.output ++ projectOutput
+  override def output: Seq[Attribute] = outerOutput ++ projectOutput
 
   // Statistics-based broadcast selection is only known after physical planning. Request a
   // distribution here so EnsureRequirements can restore the streamed LIMIT side's parallelism.
@@ -411,11 +437,30 @@ case class LateralVectorSearchExec(
   }
 
   override protected def doExecute(): RDD[InternalRow] = {
+    if (centroidShuffleEnabled) {
+      val table = innerTable match {
+        case table: FileStoreTable => table
+        case _ =>
+          throw new IllegalArgumentException("Centroid shuffle requires a file store table.")
+      }
+      val scan = table
+        .newBatchVectorSearchBuilder()
+        .withVectorColumn(columnName)
+        .withLimit(limit)
+        .withOptions(options.asJava)
+        .newVectorScan()
+        .scan()
+      val plan = CentroidVectorSearchPlan.create(table, columnName, limit, options.asJava, scan)
+      return executeCentroidShuffle(plan)
+    }
+
     child.execute().mapPartitions {
       outerRows =>
         val queryVectorProjection = UnsafeProjection.create(Seq(queryVectorExpr), child.output)
         val rightProjection =
           UnsafeProjection.create(projectList, child.output ++ vectorSearchOutput)
+        val resultProjection =
+          UnsafeProjection.create(output, child.output ++ projectOutput)
         val joinedRow = new JoinedRow
         val readerTracker = new LateralVectorSearchReaderTracker
         Option(TaskContext.get())
@@ -438,10 +483,44 @@ case class LateralVectorSearchExec(
             } else {
               search(searchBatch.toVector, searchContext).map {
                 case (outerRow, rightRow) =>
-                  joinedRow(outerRow, rightRow)
-                  joinedRow.copy()
+                  resultProjection(joinedRow(outerRow, rightRow)).copy()
               }
             }
+        }
+    }
+  }
+
+  private def executeCentroidShuffle(plan: CentroidVectorSearchPlan): RDD[InternalRow] = {
+    val partitions = SQLConf.get.numShufflePartitions
+    val batchSize =
+      math.max(1, new CoreOptions(innerTable.options()).vectorSearchLateralJoinBatchSize())
+    val queries = child.execute().mapPartitions {
+      input =>
+        val vectorProjection = UnsafeProjection.create(Seq(queryVectorExpr), child.output)
+        val outerProjection = UnsafeProjection.create(outerOutput, child.output)
+        input.flatMap {
+          row =>
+            toFloatArray(vectorProjection(row).get(0, queryVectorExpr.dataType)).iterator.map {
+              vector => (outerProjection(row).copy(), vector)
+            }
+        }
+    }
+
+    CentroidQueryShuffle.execute(queries, plan, partitions, batchSize, limit).mapPartitions {
+      matches =>
+        val project = UnsafeProjection.create(projectList, outerOutput ++ vectorSearchOutput)
+        val projection = UnsafeProjection.create(output, output)
+        val joined = new JoinedRow
+        val right = new GenericInternalRow(vectorSearchOutput.size)
+        val rowIdColumns = vectorSearchOutput.map(_.name == SpecialFields.ROW_ID.name())
+        matches.map {
+          case (outer, rowId, score) =>
+            rowIdColumns.zipWithIndex.foreach {
+              case (true, index) => right.setLong(index, rowId)
+              case (false, index) => right.setFloat(index, score)
+            }
+            val projected = project(joined(outer, right))
+            projection(joined(outer, projected)).copy()
         }
     }
   }
