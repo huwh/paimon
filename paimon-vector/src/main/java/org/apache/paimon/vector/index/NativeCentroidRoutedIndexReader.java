@@ -20,9 +20,11 @@ package org.apache.paimon.vector.index;
 
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.globalindex.AbstractVectorGlobalIndexReader;
+import org.apache.paimon.globalindex.CentroidBatchIndexReader;
 import org.apache.paimon.globalindex.CentroidIndexFile;
 import org.apache.paimon.globalindex.CentroidShardFilterReader;
 import org.apache.paimon.globalindex.GlobalIndexIOMeta;
+import org.apache.paimon.globalindex.GlobalIndexReader;
 import org.apache.paimon.globalindex.ScoreGetter;
 import org.apache.paimon.globalindex.ScoredGlobalIndexResult;
 import org.apache.paimon.globalindex.io.GlobalIndexFileReader;
@@ -58,7 +60,7 @@ import static org.apache.paimon.utils.Preconditions.checkArgument;
 
 /** Routes queries to shard files using row IDs relative to their shared range. */
 final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexReader
-        implements CentroidShardFilterReader {
+        implements CentroidShardFilterReader, CentroidBatchIndexReader {
     private static final int JOINT_OUTER_PROBES = 4;
     private static final int[] NO_CENTERS = new int[0];
 
@@ -168,8 +170,25 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
                 files, Collections.singletonList(shard), fieldType, executor, indexType);
     }
 
+    @Override
+    public int[] route(float[] vector, int nprobe) {
+        if (vectorCount == 0) {
+            return NO_CENTERS;
+        }
+        int width = Math.min(nprobe, routing.nlist());
+        return Arrays.stream(model().findNearestCentroids(vector, width))
+                .filter(shards::containsKey)
+                .toArray();
+    }
+
+    @Override
+    public GlobalIndexReader openCentroidShard(int centroidId) {
+        GlobalIndexIOMeta shard = shards.get(centroidId);
+        return shard == null ? null : openShard(shard);
+    }
+
     private int initialWidth(VectorSearch query) {
-        String width = query.options().get("centroid.nprobe");
+        String width = query.options().get(CENTROID_NPROBE);
         if ("diskann".equals(indexType) && query.options().containsKey("ivf.nprobe")) {
             throw new IllegalArgumentException(
                     "Use centroid.nprobe for DiskANN outer routing and diskann.l_search for graph search");
@@ -376,7 +395,7 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
     }
 
     private boolean automatic(VectorSearch query) {
-        return !query.options().containsKey("centroid.nprobe");
+        return !query.options().containsKey(CENTROID_NPROBE);
     }
 
     @Override
@@ -532,7 +551,7 @@ final class NativeCentroidRoutedIndexReader extends AbstractVectorGlobalIndexRea
             Route route = plans.get(i);
             if (route.centers.length > 0) {
                 int visited = route.visited.size();
-                if (!batch.options().containsKey("centroid.nprobe")
+                if (!batch.options().containsKey(CENTROID_NPROBE)
                         && visited < routing.nlist()
                         && route.matches.size() < required) {
                     int width = (int) Math.min(routing.nlist(), (long) visited * 2);
